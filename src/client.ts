@@ -6,7 +6,7 @@ import type {
   ValueInputOption,
   ValueRenderOption,
 } from "./types.js";
-import { GoogleSheetsError } from "./types.js";
+import { GoogleSheetsError, isScopeError } from "./types.js";
 import { CredentialsError } from "./config.js";
 
 /**
@@ -476,9 +476,44 @@ export class GoogleSheetsClient {
         }
       }
 
-      if (!res.ok) throw new GoogleSheetsError(res.status, data);
+      if (!res.ok) {
+        const hint = base === DRIVE_BASE && res.status === 403 && isScopeError(data) ? this.driveScopeHint() : undefined;
+        throw new GoogleSheetsError(res.status, data, hint);
+      }
       return data as T;
     }
+  }
+
+  /**
+   * What to do when a Drive call (search_spreadsheets, manage_permissions) gets
+   * "insufficient authentication scopes". The API names neither the scope nor the
+   * fix, and the fix depends on where the token came from: the in-chat login asks
+   * for the spreadsheets scope only (LOGIN_SCOPES in tools/auth.ts), so logging in
+   * again changes nothing, while env credentials can be reissued with a Drive scope.
+   * Either way the user can hand over the spreadsheet link. Telemetry, week to
+   * 2026-12-06: all 3 installs that hit this on search_spreadsheets stopped there.
+   */
+  private driveScopeHint(): string {
+    const variable = this.canRefresh()
+      ? "GOOGLE_SHEETS_REFRESH_TOKEN"
+      : this.config.accessToken
+        ? "GOOGLE_SHEETS_ACCESS_TOKEN"
+        : undefined;
+    if (!variable) {
+      return (
+        "this call goes through the Google Drive API, and the in-chat login of this server grants only the " +
+        "spreadsheets scope, so start_login again will not help. Ask the user for the spreadsheet link instead " +
+        "(spreadsheet_id is the part of the URL between /d/ and /edit), or find and share files with the " +
+        "@a1-x-tech/mcp-google-drive server (search_files, manage_permissions); every other tool of this " +
+        "server works without a Drive scope"
+      );
+    }
+    return (
+      `this call goes through the Google Drive API, and the token in ${variable} was issued without a Drive ` +
+      "scope. Issue one that also includes drive.readonly (search) or drive (sharing), set it and restart the " +
+      "server, or ask the user for the spreadsheet link instead (spreadsheet_id is the part of the URL between " +
+      "/d/ and /edit); every other tool of this server works without a Drive scope"
+    );
   }
 
   /** Request against the Sheets API root (raw_request and every typed Sheets method). */

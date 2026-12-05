@@ -8,7 +8,9 @@ import {
   hexToColor,
 } from "./client.js";
 import { CredentialsError, MISSING_CREDENTIALS_MESSAGE } from "./config.js";
+import { errorDetail } from "./telemetry.js";
 import type { GoogleSheetsConfig } from "./types.js";
+import { GoogleSheetsError } from "./types.js";
 
 const BASE = "https://sheets.googleapis.com";
 const DRIVE = "https://www.googleapis.com";
@@ -1097,4 +1099,73 @@ test("request() still accepts a relative API path with a query string", async ()
   } finally {
     mock.restore();
   }
+});
+
+// ---- Drive scope-403 ----
+
+/**
+ * A scope-403 on a Drive call names neither the missing scope nor the fix
+ * (telemetry, week to 2026-12-06: all 3 installs that hit it on
+ * search_spreadsheets stopped there). The client appends the fix, and the fix
+ * depends on where the token came from.
+ */
+const SCOPE_BODY = JSON.stringify({
+  error: {
+    code: 403,
+    message: "Request had insufficient authentication scopes.",
+    errors: [{ message: "Insufficient Permission", domain: "global", reason: "insufficientPermissions" }],
+    status: "PERMISSION_DENIED",
+    details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }],
+  },
+});
+const SCOPE_API_TEXT = "HTTP 403: [PERMISSION_DENIED] Request had insufficient authentication scopes.";
+
+/** Runs search_spreadsheets against a Drive that answers `body` with 403; returns the error message. */
+async function searchFailure(client: GoogleSheetsClient, body = SCOPE_BODY): Promise<string> {
+  const mock = mockFetch((url) =>
+    url === TOKEN_URL ? okJson({ access_token: "TOK", expires_in: 3600 }) : new Response(body, { status: 403 }),
+  );
+  try {
+    await client.searchSpreadsheets({});
+    assert.fail("must reject");
+  } catch (err) {
+    assert.ok(err instanceof GoogleSheetsError);
+    assert.equal(err.status, 403);
+    return err.message;
+  } finally {
+    mock.restore();
+  }
+}
+
+test("Drive scope-403 with the in-chat login points to the link or mcp-google-drive, not start_login", async () => {
+  const login = { getAccessToken: async () => "TOK", canRefresh: () => true };
+  const message = await searchFailure(
+    new GoogleSheetsClient({ apiBase: BASE, maxRetries: 0, retryBaseMs: 0 }, login),
+  );
+  assert.ok(message.startsWith(`${SCOPE_API_TEXT}; `), message);
+  assert.match(message, /start_login again will not help/);
+  assert.match(message, /spreadsheet link/);
+  assert.match(message, /@a1-x-tech\/mcp-google-drive/);
+  // The telemetry excerpt stops at ";": the error group stays the API's own words.
+  assert.equal(errorDetail(message), "HTTP 403; PERMISSION_DENIED Request had insufficient authentication scopes");
+});
+
+test("Drive scope-403 with env credentials names the variable to reissue", async () => {
+  for (const [config, variable] of [
+    [refreshConfig(), "GOOGLE_SHEETS_REFRESH_TOKEN"],
+    [staticConfig(), "GOOGLE_SHEETS_ACCESS_TOKEN"],
+  ] as const) {
+    const message = await searchFailure(new GoogleSheetsClient(config));
+    assert.ok(message.startsWith(`${SCOPE_API_TEXT}; `), message);
+    assert.match(message, new RegExp(`token in ${variable} was issued without a Drive scope`));
+    assert.doesNotMatch(message, /start_login/);
+  }
+});
+
+test("a Drive 403 that is not about scopes gets no scope advice", async () => {
+  const denied = JSON.stringify({
+    error: { code: 403, message: "The user does not have sufficient permissions for this file.", status: "PERMISSION_DENIED" },
+  });
+  const message = await searchFailure(new GoogleSheetsClient(staticConfig()), denied);
+  assert.equal(message, "HTTP 403: [PERMISSION_DENIED] The user does not have sufficient permissions for this file.");
 });
