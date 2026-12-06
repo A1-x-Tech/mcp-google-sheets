@@ -1120,13 +1120,17 @@ const SCOPE_BODY = JSON.stringify({
 });
 const SCOPE_API_TEXT = "HTTP 403: [PERMISSION_DENIED] Request had insufficient authentication scopes.";
 
-/** Runs search_spreadsheets against a Drive that answers `body` with 403; returns the error message. */
-async function searchFailure(client: GoogleSheetsClient, body = SCOPE_BODY): Promise<string> {
+/** Runs `call` against a Drive that answers `body` with 403; returns the error message. */
+async function driveFailure(
+  client: GoogleSheetsClient,
+  call: (c: GoogleSheetsClient) => Promise<unknown> = (c) => c.searchSpreadsheets({}),
+  body = SCOPE_BODY,
+): Promise<string> {
   const mock = mockFetch((url) =>
     url === TOKEN_URL ? okJson({ access_token: "TOK", expires_in: 3600 }) : new Response(body, { status: 403 }),
   );
   try {
-    await client.searchSpreadsheets({});
+    await call(client);
     assert.fail("must reject");
   } catch (err) {
     assert.ok(err instanceof GoogleSheetsError);
@@ -1137,35 +1141,53 @@ async function searchFailure(client: GoogleSheetsClient, body = SCOPE_BODY): Pro
   }
 }
 
-test("Drive scope-403 with the in-chat login points to the link or mcp-google-drive, not start_login", async () => {
-  const login = { getAccessToken: async () => "TOK", canRefresh: () => true };
-  const message = await searchFailure(
-    new GoogleSheetsClient({ apiBase: BASE, maxRetries: 0, retryBaseMs: 0 }, login),
+const loginClient = () =>
+  new GoogleSheetsClient(
+    { apiBase: BASE, maxRetries: 0, retryBaseMs: 0 },
+    { getAccessToken: async () => "TOK", canRefresh: () => true },
   );
+const grant = (c: GoogleSheetsClient) =>
+  c.grantPermission({ spreadsheetId: "s1", role: "reader", type: "user", emailAddress: "a@example.com" });
+
+test("search scope-403 with the in-chat login points to the link or search_files, not start_login", async () => {
+  const message = await driveFailure(loginClient());
   assert.ok(message.startsWith(`${SCOPE_API_TEXT}; `), message);
   assert.match(message, /start_login again will not help/);
   assert.match(message, /spreadsheet link/);
-  assert.match(message, /@a1-x-tech\/mcp-google-drive/);
+  assert.match(message, /search_files of the @a1-x-tech\/mcp-google-drive server/);
   // The telemetry excerpt stops at ";": the error group stays the API's own words.
   assert.equal(errorDetail(message), "HTTP 403; PERMISSION_DENIED Request had insufficient authentication scopes");
 });
 
-test("Drive scope-403 with env credentials names the variable to reissue", async () => {
+test("search scope-403 with env credentials names the variable to reissue with drive.readonly", async () => {
   for (const [config, variable] of [
     [refreshConfig(), "GOOGLE_SHEETS_REFRESH_TOKEN"],
     [staticConfig(), "GOOGLE_SHEETS_ACCESS_TOKEN"],
   ] as const) {
-    const message = await searchFailure(new GoogleSheetsClient(config));
+    const message = await driveFailure(new GoogleSheetsClient(config));
     assert.ok(message.startsWith(`${SCOPE_API_TEXT}; `), message);
     assert.match(message, new RegExp(`token in ${variable} was issued without a Drive scope`));
+    assert.match(message, /drive\.readonly/);
     assert.doesNotMatch(message, /start_login/);
   }
+});
+
+test("permissions scope-403 never asks for the link: the call already has the spreadsheet id", async () => {
+  const viaLogin = await driveFailure(loginClient(), grant);
+  assert.ok(viaLogin.startsWith(`${SCOPE_API_TEXT}; `), viaLogin);
+  assert.match(viaLogin, /manage_permissions of the @a1-x-tech\/mcp-google-drive server/);
+  assert.doesNotMatch(viaLogin, /spreadsheet link|search_files/);
+
+  const viaEnv = await driveFailure(new GoogleSheetsClient(staticConfig()), grant);
+  assert.match(viaEnv, /token in GOOGLE_SHEETS_ACCESS_TOKEN was issued without a Drive scope/);
+  assert.match(viaEnv, /includes the drive scope/);
+  assert.doesNotMatch(viaEnv, /spreadsheet link|start_login/);
 });
 
 test("a Drive 403 that is not about scopes gets no scope advice", async () => {
   const denied = JSON.stringify({
     error: { code: 403, message: "The user does not have sufficient permissions for this file.", status: "PERMISSION_DENIED" },
   });
-  const message = await searchFailure(new GoogleSheetsClient(staticConfig()), denied);
+  const message = await driveFailure(new GoogleSheetsClient(staticConfig()), grant, denied);
   assert.equal(message, "HTTP 403: [PERMISSION_DENIED] The user does not have sufficient permissions for this file.");
 });

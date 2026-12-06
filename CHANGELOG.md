@@ -11,10 +11,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 - `search_spreadsheets` and `manage_permissions`: a 403 "insufficient authentication scopes"
   now says what to do. The in-chat login grants only the spreadsheets scope, so logging in
-  again does not help: the error suggests asking the user for the spreadsheet link or using
-  `@a1-x-tech/mcp-google-drive` (`search_files`, `manage_permissions`). With env credentials it
-  names the variable to reissue with a Drive scope. In the week to 6.12 all three installs
-  that hit this on `search_spreadsheets` stopped there.
+  again does not help. For a search the error suggests asking the user for the spreadsheet
+  link or `search_files` of `@a1-x-tech/mcp-google-drive`; for permissions, which already have
+  the spreadsheet id, `manage_permissions` of that server. With env credentials it names the
+  variable to reissue with a Drive scope. In the week to 6.12 all three installs that hit this
+  on `search_spreadsheets` stopped there.
 
 ## [1.2.1] — 2026-11-28
 
