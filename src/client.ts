@@ -6,7 +6,7 @@ import type {
   ValueInputOption,
   ValueRenderOption,
 } from "./types.js";
-import { GoogleSheetsError } from "./types.js";
+import { GoogleSheetsError, isScopeError } from "./types.js";
 import { CredentialsError } from "./config.js";
 
 /**
@@ -37,6 +37,9 @@ export const DRIVE_BASE = "https://www.googleapis.com/";
 const SPREADSHEET_MIME = "application/vnd.google-apps.spreadsheet";
 
 type QueryValue = string | number | boolean | string[] | undefined;
+
+/** What a Drive call is for — it decides the advice on a scope-403 (see driveScopeHint). */
+type DrivePurpose = "search" | "file";
 
 /**
  * A cell rectangle in the batchUpdate coordinate system: numeric sheetId plus
@@ -481,6 +484,39 @@ export class GoogleSheetsClient {
     }
   }
 
+  /**
+   * What to do when a Drive call gets "insufficient authentication scopes". The
+   * API names neither the scope nor the fix, and the fix depends on the call and
+   * on where the token came from. The in-chat login asks for the spreadsheets
+   * scope only (LOGIN_SCOPES in tools/auth.ts), so logging in again changes
+   * nothing; env credentials can be reissued with a Drive scope. A search can be
+   * replaced by the spreadsheet link; a call on a known file (permissions) already
+   * has its id, so the link would only invite a pointless retry. Telemetry, week
+   * to 2026-12-06: all 3 installs that hit this on search_spreadsheets stopped there.
+   */
+  private driveScopeHint(purpose: DrivePurpose): string {
+    const variable = this.canRefresh()
+      ? "GOOGLE_SHEETS_REFRESH_TOKEN"
+      : this.config.accessToken
+        ? "GOOGLE_SHEETS_ACCESS_TOKEN"
+        : undefined;
+    const head = variable
+      ? `this call goes through the Google Drive API, and the token in ${variable} was issued without a Drive scope.`
+      : "this call goes through the Google Drive API, and the in-chat login of this server grants only the " +
+        "spreadsheets scope, so start_login again will not help.";
+    const rest = "; every other tool of this server works without a Drive scope";
+    const link = "the spreadsheet link (spreadsheet_id is the part of the URL between /d/ and /edit)";
+    if (purpose === "search") {
+      return variable
+        ? `${head} Issue one that also includes drive.readonly, set it and restart the server, or ask the user for ${link}${rest}`
+        : `${head} Ask the user for ${link}, or search with search_files of the @a1-x-tech/mcp-google-drive server${rest}`;
+    }
+    return variable
+      ? `${head} Issue one that also includes the drive scope, set it and restart the server${rest}`
+      : `${head} Retrying with this spreadsheet_id will not help either: change access with manage_permissions of ` +
+          `the @a1-x-tech/mcp-google-drive server, which logs in with the drive scope${rest}`;
+  }
+
   /** Request against the Sheets API root (raw_request and every typed Sheets method). */
   async request<T = unknown>(
     method: HttpMethod,
@@ -491,14 +527,25 @@ export class GoogleSheetsClient {
     return this.httpRequest<T>(this.base, method, path, body, query);
   }
 
-  /** Request against the Drive API root — internal (search, permissions, smoke cleanup). */
+  /**
+   * Request against the Drive API root — internal (search, permissions, smoke
+   * cleanup). A scope-403 is rethrown with {@link driveScopeHint} for `purpose`.
+   */
   private async driveRequest<T = unknown>(
+    purpose: DrivePurpose,
     method: HttpMethod,
     path: string,
     body?: Record<string, unknown>,
     query?: Record<string, QueryValue>,
   ): Promise<T> {
-    return this.httpRequest<T>(DRIVE_BASE, method, path, body, query);
+    try {
+      return await this.httpRequest<T>(DRIVE_BASE, method, path, body, query);
+    } catch (err) {
+      if (err instanceof GoogleSheetsError && err.status === 403 && isScopeError(err.body)) {
+        throw new GoogleSheetsError(err.status, err.body, this.driveScopeHint(purpose));
+      }
+      throw err;
+    }
   }
 
   // ---- Spreadsheets ----
@@ -544,7 +591,7 @@ export class GoogleSheetsClient {
       const escaped = p.nameContains.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
       terms.push(`name contains '${escaped}'`);
     }
-    return this.driveRequest("GET", "drive/v3/files", undefined, {
+    return this.driveRequest("search", "GET", "drive/v3/files", undefined, {
       q: terms.join(" and "),
       pageSize: p.pageSize,
       pageToken: p.pageToken,
@@ -1032,6 +1079,7 @@ export class GoogleSheetsClient {
     pageToken?: string;
   }): Promise<unknown> {
     return this.driveRequest(
+      "file",
       "GET",
       `drive/v3/files/${encodeURIComponent(p.spreadsheetId)}/permissions`,
       undefined,
@@ -1060,6 +1108,7 @@ export class GoogleSheetsClient {
     }
     if (p.type === "domain" && !p.domain) throw new Error('type "domain" requires domain.');
     return this.driveRequest(
+      "file",
       "POST",
       `drive/v3/files/${encodeURIComponent(p.spreadsheetId)}/permissions`,
       compact({
@@ -1084,6 +1133,7 @@ export class GoogleSheetsClient {
     role: "reader" | "commenter" | "writer";
   }): Promise<unknown> {
     return this.driveRequest(
+      "file",
       "PATCH",
       `drive/v3/files/${encodeURIComponent(p.spreadsheetId)}/permissions/${encodeURIComponent(p.permissionId)}`,
       { role: p.role },
@@ -1094,6 +1144,7 @@ export class GoogleSheetsClient {
   /** Revokes a permission by its id. */
   async revokePermission(spreadsheetId: string, permissionId: string): Promise<unknown> {
     return this.driveRequest(
+      "file",
       "DELETE",
       `drive/v3/files/${encodeURIComponent(spreadsheetId)}/permissions/${encodeURIComponent(permissionId)}`,
       undefined,
@@ -1108,6 +1159,7 @@ export class GoogleSheetsClient {
    */
   async deleteSpreadsheetFile(spreadsheetId: string): Promise<unknown> {
     return this.driveRequest(
+      "file",
       "DELETE",
       `drive/v3/files/${encodeURIComponent(spreadsheetId)}`,
       undefined,

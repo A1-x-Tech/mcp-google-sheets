@@ -39,7 +39,9 @@ npm run smoke      # live check: read-only by default; GOOGLE_SHEETS_SMOKE_WRITE
   is pinned to the Sheets origin, the private `driveRequest()` to the Drive origin),
   enforces an AbortController timeout that also covers reading the body, retries 429 always
   but 5xx/network errors **only for GET** — replaying a write after an ambiguous failure
-  would duplicate it — and throws `GoogleSheetsError(status, body)`. Typed per-endpoint
+  would duplicate it — and throws `GoogleSheetsError(status, body, hint)`. `driveRequest()`
+  rethrows a scope-403 with `driveScopeHint(purpose)`: what to do, by call (search or a known
+  file) and token source. Typed per-endpoint
   methods build the batchUpdate requests and computed fields masks; `hexToColor()`,
   `buildCellFormat()`, `buildChartSpec()`, `buildConditionalRule()` map the normalized
   vocabulary (hex colors, snake_case enums, simplified chart params) to the wire shapes.
